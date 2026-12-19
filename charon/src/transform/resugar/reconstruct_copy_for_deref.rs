@@ -3,6 +3,10 @@
 //! A statement like `*tuple.1 = x` can become `_tmp = noretag read tuple.1; *_tmp = x`.
 //! The copy only reads the pointer; we put the dereference back on `tuple.1`. This also
 //! applies to shared references and boxes, and to reads of pointer metadata.
+//!
+//! The use may also be in the terminator of the block (e.g. an argument of a call, like the
+//! `add_with_overflow` call of `*tuple.1 += x`), and a copy that is never used is removed (optimized
+//! MIR, which is what we get for dependencies such as the standard library, has some).
 use std::ops::ControlFlow;
 
 use crate::ids::IndexVec;
@@ -37,13 +41,26 @@ impl VisitBody for UseCollector<'_> {
                 && (info.use_loc.is_none() || info.use_loc == self.current_st)
             {
                 info.use_loc = self.current_st;
-                // We conservatively skip replacing into a statement that has by-move operands, to
-                // avoid cases like:
+                // We skip replacing into a statement (or terminator) that moves out of the local
+                // the pointer was read from, to avoid cases like:
                 //   tmp = noretag copy pair._0
                 //   out = (move pair._0, copy (*tmp))
-                self.body[loc].dyn_visit_in_body(|operand: &Operand| {
-                    info.invalid |= matches!(operand, Operand::Move(_));
-                });
+                let source_local = match &info.assignment {
+                    Some((_, source)) => source.local_id(),
+                    None => None,
+                };
+                let mut check = |operand: &Operand| {
+                    if let Operand::Move(moved) = operand {
+                        info.invalid |= source_local.is_none() || moved.local_id() == source_local;
+                    }
+                };
+                if loc.statement < self.body.body[loc.block].statements.len() {
+                    self.body[loc].dyn_visit_in_body(&mut check);
+                } else {
+                    self.body.body[loc.block]
+                        .terminator
+                        .dyn_visit_in_body(&mut check);
+                }
             } else {
                 info.invalid = true;
             }
@@ -106,8 +123,10 @@ impl UllbcPass for Transform {
                 collector.current_st = Some(StmtLoc::new(block, statement));
                 collector.visit(st);
             }
-            collector.current_st = None;
+            // A use in the terminator is located after the last statement.
+            collector.current_st = Some(StmtLoc::new(block, data.statements.len()));
             collector.visit(&data.terminator);
+            collector.current_st = None;
         }
         if !collector.has_candidate {
             return;
@@ -123,14 +142,32 @@ impl UllbcPass for Transform {
                     .all(|st| st.kind.is_nop())
         };
         let mut replacements: IndexMap<LocalId, Place> = IndexMap::new();
+        let mut removed: Vec<StmtLoc> = Vec::new();
         for (local, info) in copies.iter_enumerated() {
-            if !info.invalid
-                && let Some((assignment, source)) = &info.assignment
-                && let Some(use_loc) = info.use_loc
-                && uninterrupted(body, *assignment, use_loc)
-            {
-                replacements.insert(local, source.clone());
-                body[*assignment].kind = StatementKind::Nop;
+            if info.invalid {
+                continue;
+            }
+            let Some((assignment, source)) = &info.assignment else {
+                continue;
+            };
+            match info.use_loc {
+                Some(use_loc) if uninterrupted(body, *assignment, use_loc) => {
+                    replacements.insert(local, source.clone());
+                }
+                // Never used: the copy is dead.
+                None if !body.locals.is_return_or_arg(local) => {}
+                _ => continue,
+            }
+            body[*assignment].kind = StatementKind::Nop;
+            removed.push(*assignment);
+        }
+        // Remove the statements we turned into nops, so that later passes which look at the
+        // next statement (e.g. the assert of an overflow check) see through them.
+        removed.sort_by_key(|loc| std::cmp::Reverse((loc.block, loc.statement)));
+        for loc in removed {
+            let statements = &mut body.body[loc.block].statements;
+            if statements[loc.statement].comments_before.is_empty() {
+                statements.remove(loc.statement);
             }
         }
         if replacements.is_empty() {
